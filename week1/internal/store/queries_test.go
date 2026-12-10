@@ -48,9 +48,9 @@ func TestFailureRateQuery(t *testing.T) {
 	}
 
 	var (
-		typ          string
+		typ           string
 		failed, total int64
-		pct          float64
+		pct           float64
 	)
 	if err := pool.QueryRow(ctx, string(sql)).Scan(&typ, &failed, &total, &pct); err != nil {
 		t.Fatal(err)
