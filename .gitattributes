@@ -1,0 +1,2 @@
+# Keep LF everywhere: Makefiles, shell scripts and SQL break or misbehave with CRLF.
+* text=auto eol=lf

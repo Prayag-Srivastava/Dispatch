@@ -1,0 +1,18 @@
+# Local environment files (copy from .env.example)
+.env
+
+# Build output
+bin/
+*.exe
+*.test
+*.out
+*.prof
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Dashboard (ext8)
+node_modules/
+dist/
