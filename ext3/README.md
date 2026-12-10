@@ -60,7 +60,7 @@ go vet ./...
 make test        # go test -race ./...  (Docker must be running)
 ```
 
-Verified in `golang:1.26` on Linux: **all tests pass under `-race`** (71
+Verified in `golang:1.26` on Linux: **all tests pass under `-race`** (72
 test and subtest results). The 3-scheduler test logged *"4 jobs for slots
 [1796905729 1796905730 1796905731 1796905732]"*: four consecutive seconds,
 each fired once.
@@ -88,7 +88,7 @@ one job per slot; together they also avoid the wasted duplicate work.
 
 1. **"Now" for the next slot is the database's `now()`**, selected in the same query as the due rows, not the worker's `time.Now()`. That's the one-clock rule from Week 3. `CreateSchedule` computes the first slot with the API server's clock, which only decides the first slot.
 2. **`FireDueSchedules` returns the number of schedule rows it processed**, so tests can see whether two schedulers processed the same row. It reads rows into a small `dueSchedule` struct with `pgx.RowToStructByPos`.
-3. **The fired job's insert also sends NOTIFY** (Extension 2), through the same `notifyNew` join.
+3. **Fired jobs wake workers** (Extension 2): after the transaction commits, `FireDueSchedules` asks the store's notifier to NOTIFY the `default` queue once. The worker process starts its own notifier for this.
 4. **A schedule whose expression can no longer be parsed is disabled** instead of failing every scheduler on every tick. That can't happen today, because the API validates first.
 5. **`NextRun` is exported** and used by the API for validation (422 with the reason). `@every` and other robfig descriptors are accepted, because `cron.ParseStandard` allows them.
 6. **`import _ "time/tzdata"`** in `cmd/api` and `cmd/worker` embeds the zone database (~450 KB), so `Asia/Kolkata` works in a minimal container.

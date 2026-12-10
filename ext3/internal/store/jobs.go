@@ -54,21 +54,19 @@ func (s *Store) CreateJob(ctx context.Context, in NewJob) (job *Job, created boo
 	if queue == "" {
 		queue = DefaultQueue
 	}
-	//
-	//    Extension 2: the same statement also sends NOTIFY dispatch_jobs (with
-	//    the queue name as payload) so an idle worker wakes up at once instead
-	//    of at its next poll. See notifyNew for why it's done this way.
 	job, err = scanJob(s.pool.QueryRow(ctx, `
-		WITH inserted AS (
-		    INSERT INTO jobs (api_key_id, idempotency_key, payload_hash, type, payload, run_at, priority, queue)
-		    VALUES ($1, $2, $3, $4, $5, COALESCE($6, now()), $7, $8)
-		    ON CONFLICT (api_key_id, idempotency_key) DO NOTHING
-		    RETURNING *
-		)
-		SELECT `+jobColumns+` FROM inserted `+notifyNew("inserted"),
+		INSERT INTO jobs (api_key_id, idempotency_key, payload_hash, type, payload, run_at, priority, queue)
+		VALUES ($1, $2, $3, $4, $5, COALESCE($6, now()), $7, $8)
+		ON CONFLICT (api_key_id, idempotency_key) DO NOTHING
+		RETURNING `+jobColumns,
 		in.APIKeyID, in.IdemKey, in.PayloadHash, in.Type, in.Payload, in.RunAt, in.Priority, queue,
 	))
 	if err == nil {
+		// Committed (one statement = its own transaction). Extension 2: wake
+		// an idle worker. This only records the queue; the NOTIFY is sent
+		// right after by the notifier goroutine (see notifier.go for why
+		// it's NOT part of the insert).
+		s.notifyReady(job)
 		return job, true, nil // we created it -> 201
 	}
 	// pgx.ErrNoRows here is EXPECTED: it means "the key already exists".
@@ -86,33 +84,6 @@ func (s *Store) CreateJob(ctx context.Context, in NewJob) (job *Job, created boo
 		return nil, false, ErrIdempotencyMismatch // same key, different job -> 422
 	}
 	return existing, false, nil // same request again -> 200, same job ID
-}
-
-// NotifyChannel is the Postgres LISTEN/NOTIFY channel workers listen on.
-const NotifyChannel = "dispatch_jobs"
-
-// notifyNew returns a LATERAL join that calls pg_notify once for every row of
-// the CTE `cte` that is ready to run now (Extension 2). The payload is the
-// job's queue, so a worker can wake the pool serving that queue.
-//
-// Why inside the same statement?
-//   - A NOTIFY is delivered only when its transaction COMMITS. Sent from the
-//     insert's own statement, a worker is never woken for a job that was
-//     rolled back, and is always woken for one that committed.
-//   - One round trip, not four (BEGIN, INSERT, NOTIFY, COMMIT): the Week 4
-//     profiling lesson.
-//
-// No row (ON CONFLICT DO NOTHING hit, or Replay of a job that isn't dead) ->
-// no notification. A future run_at -> no notification either: nobody can run
-// it yet; the workers' fallback poll finds it once it is due.
-//
-// (A plain CTE "SELECT pg_notify(...)" would NOT work: Postgres skips a
-// SELECT-only CTE the main query doesn't read. Joining it in forces it to run.)
-func notifyNew(cte string) string {
-	return `LEFT JOIN LATERAL (
-		    SELECT pg_notify('` + NotifyChannel + `', ` + cte + `.queue)
-		    WHERE ` + cte + `.run_at <= now()
-		) AS woke ON true`
 }
 
 // getByIdemKey reads the job a client created with a given idempotency key.

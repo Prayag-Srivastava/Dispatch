@@ -44,6 +44,7 @@ func startDelay(t *testing.T, pool *pgxpool.Pool, id string) time.Duration {
 func listeningWorker(t *testing.T, s *store.Store, pool *pgxpool.Pool) (cancel func()) {
 	t.Helper()
 	ctx, stop := context.WithCancel(context.Background())
+	s.StartNotifier(ctx) // createJob uses s: it must send NOTIFYs, as the API does
 	w := New(Config{ID: "w1", Concurrency: 2, ListenDSN: pool.Config().ConnString()}, s, DemoHandlers())
 	wait := startWorker(w, ctx, ctx)
 	return func() { stop(); wait() }

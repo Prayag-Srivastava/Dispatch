@@ -189,13 +189,9 @@ func (s *Store) FireDueSchedules(ctx context.Context) (int, error) {
 			key := fmt.Sprintf("schedule:%s:%d", sc.ID, sc.NextRunAt.Unix())
 			hash := sha256.Sum256(sc.Payload)
 			if _, err := tx.Exec(ctx, `
-				WITH inserted AS (
-				    INSERT INTO jobs (api_key_id, idempotency_key, payload_hash, type, payload)
-				    VALUES ($1, $2, $3, $4, $5)
-				    ON CONFLICT (api_key_id, idempotency_key) DO NOTHING
-				    RETURNING *
-				)
-				SELECT 1 FROM inserted `+notifyNew("inserted"),
+				INSERT INTO jobs (api_key_id, idempotency_key, payload_hash, type, payload)
+				VALUES ($1, $2, $3, $4, $5)
+				ON CONFLICT (api_key_id, idempotency_key) DO NOTHING`,
 				sc.APIKeyID, key, hash[:], sc.JobType, sc.Payload); err != nil {
 				return fmt.Errorf("insert job for schedule %s: %w", sc.ID, err)
 			}
@@ -220,6 +216,11 @@ func (s *Store) FireDueSchedules(ctx context.Context) (int, error) {
 	})
 	if err != nil {
 		return 0, err
+	}
+	if fired > 0 {
+		// Committed: wake a worker for the new jobs (Extension 2). Scheduled
+		// jobs always go to the default queue.
+		s.notifyQueue(DefaultQueue)
 	}
 	return fired, nil
 }

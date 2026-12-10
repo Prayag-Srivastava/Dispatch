@@ -21,6 +21,10 @@ var (
 // hands each query its own connection.
 type Store struct {
 	pool *pgxpool.Pool
+
+	// notifier (Extension 2) sends NOTIFYs for new ready jobs. nil = off.
+	// Set once by StartNotifier before the Store is used; read-only after.
+	notifier *notifier
 }
 
 func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
