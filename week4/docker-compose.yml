@@ -1,0 +1,40 @@
+# The full local stack: Postgres, migrations, API, 3 workers, a test webhook
+# receiver.  docker compose up --build
+services:
+  postgres:
+    image: postgres:16
+    environment: { POSTGRES_USER: dispatch, POSTGRES_PASSWORD: dispatch, POSTGRES_DB: dispatch }
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dispatch"]
+      interval: 2s
+      retries: 30
+  migrate:
+    image: migrate/migrate:v4.17.1
+    volumes: [./migrations:/migrations]
+    command: ["-path", "/migrations", "-database", "postgres://dispatch:dispatch@postgres:5432/dispatch?sslmode=disable", "up"]
+    depends_on: { postgres: { condition: service_healthy } }
+  api:
+    build: .
+    entrypoint: ["/app/api"]
+    environment:
+      DATABASE_URL: postgres://dispatch:dispatch@postgres:5432/dispatch?sslmode=disable
+    ports: ["8080:8080"]
+    depends_on: { migrate: { condition: service_completed_successfully } }
+  worker:
+    build: .
+    entrypoint: ["/app/worker"]
+    environment:
+      DATABASE_URL: postgres://dispatch:dispatch@postgres:5432/dispatch?sslmode=disable
+      WEBHOOK_SECRET: dev-secret
+      ALLOW_PRIVATE_WEBHOOKS: "true"   # local only: the receiver is on the private Docker network
+    deploy: { replicas: 3 }
+    stop_grace_period: 30s             # > the worker's 20s drain timeout
+    depends_on: { migrate: { condition: service_completed_successfully } }
+  receiver:
+    build: .
+    entrypoint: ["/app/receiver"]
+    environment: { WEBHOOK_SECRET: dev-secret }
+volumes:
+  pgdata:
