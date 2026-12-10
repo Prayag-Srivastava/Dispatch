@@ -165,7 +165,7 @@ func (w *Worker) Run(stopCtx, jobsCtx context.Context) error {
 // The job it is running when that happens still finishes (under jobsCtx).
 //
 // wake is the pool's wake-up channel, or nil when not listening.
-func (w *Worker) loop(stopCtx, jobsCtx context.Context, queues []string, wake <-chan struct{}) {
+func (w *Worker) loop(stopCtx, jobsCtx context.Context, queues []string, wake chan struct{}) {
 	idle := 0
 	for stopCtx.Err() == nil {
 		job, err := w.store.ClaimJob(stopCtx, w.id, w.lease, queues...)
@@ -180,6 +180,17 @@ func (w *Worker) loop(stopCtx, jobsCtx context.Context, queues []string, wake <-
 			continue
 		}
 		idle = 0
+		if wake != nil {
+			// Extension 2: we found work, so there may be more. Pass the
+			// wake-up on to a sibling loop (never blocks). One coalesced
+			// NOTIFY for a burst of jobs wakes one loop; each loop that finds
+			// a job wakes the next, so the whole pool is busy within a few
+			// claims. When a claim finds nothing, the chain stops.
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
 		w.execute(jobsCtx, job)
 	}
 }

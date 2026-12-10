@@ -212,19 +212,15 @@ func (s *Store) ReapExpired(ctx context.Context) (int, error) {
 // replays at the same instant can't both succeed: the second one's UPDATE
 // re-checks the row after the first commits and finds it 'queued'.
 func (s *Store) Replay(ctx context.Context, apiKeyID, jobID string) (*Job, error) {
-	// Extension 2: the replayed job is ready now, so wake a worker (NOTIFY,
-	// delivered when this statement commits; see notifyNew).
 	job, err := scanJob(s.pool.QueryRow(ctx, `
-		WITH replayed AS (
-		    UPDATE jobs
-		    SET status = 'queued', attempts = 0, run_at = now(),
-		        locked_by = NULL, lease_expires_at = NULL, updated_at = now()
-		    WHERE id = $1 AND api_key_id = $2 AND status = 'dead'
-		    RETURNING *
-		)
-		SELECT `+jobColumns+` FROM replayed `+notifyNew("replayed"),
+		UPDATE jobs
+		SET status = 'queued', attempts = 0, run_at = now(),
+		    locked_by = NULL, lease_expires_at = NULL, updated_at = now()
+		WHERE id = $1 AND api_key_id = $2 AND status = 'dead'
+		RETURNING `+jobColumns,
 		jobID, apiKeyID))
 	if err == nil {
+		s.notifyReady(job) // Extension 2: it's ready now, wake a worker
 		return job, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {

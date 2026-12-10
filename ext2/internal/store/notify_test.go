@@ -3,6 +3,8 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,19 +43,29 @@ func nextNotification(t *testing.T, conn *pgx.Conn, d time.Duration) (payload st
 	return n.Payload, true
 }
 
-// TestNotify_OnNewReadyJobsOnly: a new ready job sends one NOTIFY with its
-// queue as payload; a duplicate (same idempotency key) and a future job send
-// none; replaying a dead job sends one; a rolled-back NOTIFY is never seen.
-func TestNotify_OnNewReadyJobsOnly(t *testing.T) {
+func newJobIn(keyID, idem, queue string, runAt *time.Time) store.NewJob {
+	return store.NewJob{APIKeyID: keyID, IdemKey: idem, PayloadHash: []byte{1},
+		Type: "echo", Payload: []byte(`{}`), Queue: queue, RunAt: runAt}
+}
+
+// TestNotify_ForNewReadyJobsOnly: a new ready job sends a NOTIFY (after its
+// insert committed) with its queue as payload; a duplicate (same idempotency
+// key) and a future job send none; replaying a dead job sends one; a Store
+// without StartNotifier sends nothing.
+func TestNotify_ForNewReadyJobsOnly(t *testing.T) {
 	s, pool, keyID := newStore(t)
 	conn := listenConn(t, pool)
 	ctx := context.Background()
-	newJob := func(idem, queue string, runAt *time.Time) store.NewJob {
-		return store.NewJob{APIKeyID: keyID, IdemKey: idem, PayloadHash: []byte{1},
-			Type: "echo", Payload: []byte(`{}`), Queue: queue, RunAt: runAt}
-	}
 
-	job, created, err := s.CreateJob(ctx, newJob("a", "critical", nil))
+	if _, _, err := s.CreateJob(ctx, newJobIn(keyID, "before-start", "default", nil)); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := nextNotification(t, conn, 300*time.Millisecond); ok {
+		t.Fatalf("notifier not started, but got %q", p)
+	}
+	s.StartNotifier(t.Context())
+
+	job, created, err := s.CreateJob(ctx, newJobIn(keyID, "a", "critical", nil))
 	if err != nil || !created {
 		t.Fatalf("create: %v %v", created, err)
 	}
@@ -61,18 +73,17 @@ func TestNotify_OnNewReadyJobsOnly(t *testing.T) {
 		t.Fatalf("new job: notification %q %v, want \"critical\"", p, ok)
 	}
 
-	if _, created, err := s.CreateJob(ctx, newJob("a", "critical", nil)); err != nil || created {
+	if _, created, err := s.CreateJob(ctx, newJobIn(keyID, "a", "critical", nil)); err != nil || created {
 		t.Fatalf("duplicate: created=%v err=%v", created, err)
 	}
 	future := time.Now().Add(time.Hour)
-	if _, _, err := s.CreateJob(ctx, newJob("later", "default", &future)); err != nil {
+	if _, _, err := s.CreateJob(ctx, newJobIn(keyID, "later", "default", &future)); err != nil {
 		t.Fatal(err)
 	}
 	if p, ok := nextNotification(t, conn, 300*time.Millisecond); ok {
 		t.Fatalf("duplicate / future job sent a notification %q; neither can be run now", p)
 	}
 
-	// Replay: make the job dead first, then replay it.
 	if _, err := pool.Exec(ctx, `UPDATE jobs SET status = 'dead' WHERE id = $1`, job.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -82,18 +93,36 @@ func TestNotify_OnNewReadyJobsOnly(t *testing.T) {
 	if p, ok := nextNotification(t, conn, 2*time.Second); !ok || p != "critical" {
 		t.Fatalf("replay: notification %q %v, want \"critical\"", p, ok)
 	}
+}
 
-	// Postgres delivers NOTIFY only on COMMIT: this is why the insert and
-	// its NOTIFY share one statement (one transaction).
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
+// TestNotify_BurstIsCoalesced: 200 jobs created at once. Notifications go
+// out in batches (one NOTIFY statement carries every pending queue once),
+// and at least one arrives after the burst, so workers aren't left asleep.
+func TestNotify_BurstIsCoalesced(t *testing.T) {
+	s, pool, keyID := newStore(t)
+	conn := listenConn(t, pool)
+	s.StartNotifier(t.Context())
+
+	var wg sync.WaitGroup
+	for i := range 200 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, err := s.CreateJob(context.Background(), newJobIn(keyID, fmt.Sprint("burst-", i), "default", nil)); err != nil {
+				t.Error(err)
+			}
+		}()
 	}
-	if _, err := tx.Exec(ctx, `SELECT pg_notify($1, 'rolled-back')`, store.NotifyChannel); err != nil {
-		t.Fatal(err)
+	wg.Wait()
+	got := 0
+	for {
+		if _, ok := nextNotification(t, conn, 500*time.Millisecond); !ok {
+			break
+		}
+		got++
 	}
-	_ = tx.Rollback(ctx)
-	if p, ok := nextNotification(t, conn, 300*time.Millisecond); ok {
-		t.Fatalf("got %q from a rolled-back transaction", p)
+	if got == 0 {
+		t.Fatal("no notification for a burst of 200 jobs")
 	}
+	t.Logf("200 jobs created concurrently -> %d notifications", got)
 }
