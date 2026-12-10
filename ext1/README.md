@@ -15,12 +15,12 @@ goroutines per queue**, so a flooded queue can't starve the others.
 | `migrations/003_priorities.up.sql` (+ down) | `priority smallint DEFAULT 0`, `queue text DEFAULT 'default'`; `jobs_queued_idx` rebuilt as `(queue, priority DESC, run_at) WHERE status = 'queued'` |
 | `internal/store/claim.go` | `ClaimJob(ctx, workerID, lease, queues...)`: only those queues, `ORDER BY priority DESC, run_at`. No queues means `default` |
 | `internal/store/jobs.go`, `store.go` | `Job.Priority` / `Job.Queue` (returned by the API); `NewJob.Priority` / `NewJob.Queue` |
-| `internal/config/config.go` | `WORKER_QUEUES` (e.g. `critical:5,default:3,low:2`), `ParseQueues`, `ValidQueueName` |
+| `internal/config/config.go` | `WORKER_QUEUES` (e.g. `critical:4,default:10,low:2`), `ParseQueues`, `ValidQueueName` |
 | `internal/worker/worker.go` | `Config.Pools []Pool`: one group of claim loops per pool, each claiming only its queues |
 | `cmd/worker/main.go` | Builds one pool per `WORKER_QUEUES` entry; refuses to start on a malformed value; pool size = total goroutines + 5 |
 | `internal/api/jobs.go` | `POST /jobs` accepts optional `"priority"` (smallint range) and `"queue"` (`[a-z0-9_-]{1,64}`); 422 otherwise |
 | `scripts/explain.sql` | Shows the index walk for one queue, and the extra Sort that `= ANY(array)` causes |
-| `docker-compose.yml`, `.env.example` | `WORKER_QUEUES: "critical:5,default:3,low:2"` |
+| `docker-compose.yml`, `.env.example` | `WORKER_QUEUES: "critical:4,default:10,low:2"` |
 
 ## How to run
 
@@ -28,7 +28,7 @@ goroutines per queue**, so a flooded queue can't starve the others.
 docker compose up -d --build
 curl -X POST localhost:8080/jobs -H "Authorization: Bearer $KEY" -H "Idempotency-Key: reset-1" \
   -d '{"type":"echo","payload":{"to":"a@b.c"},"queue":"critical","priority":10}'
-docker compose logs worker | grep "pool started"     # queues=[critical] concurrency=5, ...
+docker compose logs worker | grep "pool started"     # queues=[critical] concurrency=4, queues=[default] concurrency=10, ...
 ```
 
 A job sent to a queue that no worker serves stays `queued` until some worker
@@ -102,6 +102,6 @@ while 282 critical jobs were still queued"*.
 3. **`worker.Pool{Queues []string, Concurrency}`** rather than one queue per pool, so the starvation trap (one pool, two queues) can be reproduced in a test. `WORKER_QUEUES` only ever builds single-queue pools.
 4. **`ParseQueues` returns an error**, and the worker exits on a malformed `WORKER_QUEUES`. Silently skipping a typo'd queue would leave its jobs queued forever. `config.Load()` keeps its signature and stores the raw string.
 5. **Queue names are validated** (`[a-z0-9_-]{1,64}`) in the API and in `WORKER_QUEUES`, and priority is checked against the `smallint` range, so bad input is a 422, not a database error (500).
-6. **`docker-compose.yml` sets `WORKER_QUEUES: "critical:5,default:3,low:2"`**, and `.env.example` documents it. Unset still means one `default` pool of `WORKER_CONCURRENCY`.
+6. **`docker-compose.yml` sets `WORKER_QUEUES: "critical:4,default:10,low:2"`**, and `.env.example` documents it. `default` keeps Week 4's 10 goroutines per worker, so the load test (which uses `default`) isn't slowed down. The first version used the handbook-style `critical:5,default:3,low:2`, which left only 9 loops in total for `default` and cut end-to-end throughput (found while measuring Extension 5). Unset still means one `default` pool of `WORKER_CONCURRENCY`.
 7. **`scripts/explain.sql`** now spreads jobs over queues and priorities and shows both plans.
 8. Everything in the Week 1–4 "Differences" lists still applies.
