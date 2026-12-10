@@ -29,7 +29,7 @@ services:
       DATABASE_URL: postgres://dispatch:dispatch@postgres:5432/dispatch?sslmode=disable
       WEBHOOK_SECRET: dev-secret
       ALLOW_PRIVATE_WEBHOOKS: "true"   # local only: the receiver is on the private Docker network
-      WORKER_QUEUES: "critical:5,default:3,low:2"   # Extension 1: one pool per queue
+      WORKER_QUEUES: "critical:4,default:10,low:2"   # Extension 1: one pool per queue
     deploy: { replicas: 3 }
     stop_grace_period: 30s             # > the worker's 20s drain timeout
     depends_on: { migrate: { condition: service_completed_successfully } }

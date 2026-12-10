@@ -108,6 +108,10 @@ func main() {
 	} else {
 		slog.Info("LISTEN_NOTIFY=false: polling only")
 	}
+	// The scheduler (Extension 3) inserts jobs from this process, so this
+	// store sends NOTIFYs too (Extension 2), until we stop claiming.
+	st := store.New(pool)
+	st.StartNotifier(stopCtx)
 	w := worker.New(worker.Config{
 		ID:           workerID(),
 		Concurrency:  cfg.Concurrency,
@@ -115,7 +119,7 @@ func main() {
 		JobTimeout:   cfg.JobTimeout,
 		Pools:        pools,
 		ListenDSN:    listenDSN,
-	}, store.New(pool), handlers)
+	}, st, handlers)
 
 	done := make(chan struct{})
 	go func() {

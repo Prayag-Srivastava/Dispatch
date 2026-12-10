@@ -31,9 +31,14 @@ func main() {
 	}
 	defer pool.Close()
 
+	// Extension 2: wake workers with NOTIFY for new jobs (sent after each
+	// commit, bursts coalesced: see store/notifier.go).
+	st := store.New(pool)
+	st.StartNotifier(ctx)
+
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           api.NewRouter(store.New(pool)),
+		Handler:           api.NewRouter(st),
 		ReadHeaderTimeout: 5 * time.Second, // protects against slow-client (Slowloris) attacks
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

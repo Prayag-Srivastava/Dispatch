@@ -54,7 +54,7 @@ make test        # go test -race ./...  (Docker must be running)
 go test -race ./internal/webhook/   # just the breaker: no Docker needed
 ```
 
-Verified in `golang:1.26` on Linux: **all tests pass under `-race`** (82
+Verified in `golang:1.26` on Linux: **all tests pass under `-race`** (83
 test and subtest results; 11 of them are breaker tests).
 
 **Mutation checks:**
