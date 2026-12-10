@@ -1,0 +1,8 @@
+.env
+.git
+bin/
+*.test
+*.prof
+README.md
+docs/
+deploy/

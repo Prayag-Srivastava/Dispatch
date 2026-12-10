@@ -1,0 +1,16 @@
+# Prometheus scrapes every worker's /metrics (Extension 5).
+global:
+  # 5s instead of the usual 15s so the local demo dashboard reacts quickly.
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: dispatch-worker
+    # The worker service has 3 replicas. Docker's DNS returns one A record
+    # per replica for the name "worker", so this finds all of them, and
+    # keeps finding them when the chaos test kills and replaces workers.
+    dns_sd_configs:
+      - names: ["worker"]
+        type: A
+        port: 2112
+        refresh_interval: 5s
