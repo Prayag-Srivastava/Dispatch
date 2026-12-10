@@ -1,0 +1,184 @@
+package worker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"github.com/Prayag-Srivastava/dispatch/internal/store"
+)
+
+// finalWriteTimeout bounds the last database write for a job (Complete,
+// Fail, Kill, Release). It uses a FRESH context: during shutdown the job's
+// context is already cancelled, and a cancelled context would cancel the
+// very UPDATE that records the result.
+const finalWriteTimeout = 5 * time.Second
+
+// Config is what a Worker needs to know.
+type Config struct {
+	ID           string // unique per process, e.g. hostname-<random>
+	Concurrency  int    // how many jobs this process runs at once
+	LeaseSeconds int    // how long each claimed job is leased
+	JobTimeout   time.Duration
+}
+
+// Worker claims and runs jobs. Several Worker processes (or instances in a
+// test) can share one database: Postgres row locks keep them from taking the
+// same job, and fencing keeps a worker that lost a job from overwriting it.
+type Worker struct {
+	id          string
+	store       *store.Store
+	handlers    map[string]HandlerFunc // written at startup, read-only after: safe
+	concurrency int
+	lease       int // seconds
+	jobTimeout  time.Duration
+}
+
+// New builds a Worker. Zero or negative settings get safe defaults.
+func New(cfg Config, s *store.Store, handlers map[string]HandlerFunc) *Worker {
+	if cfg.Concurrency <= 0 {
+		cfg.Concurrency = 1
+	}
+	if cfg.LeaseSeconds <= 0 {
+		cfg.LeaseSeconds = 30
+	}
+	if cfg.JobTimeout <= 0 {
+		cfg.JobTimeout = time.Minute
+	}
+	return &Worker{
+		id:          cfg.ID,
+		store:       s,
+		handlers:    handlers,
+		concurrency: cfg.Concurrency,
+		lease:       cfg.LeaseSeconds,
+		jobTimeout:  cfg.JobTimeout,
+	}
+}
+
+// Run starts `concurrency` claim loops plus the reaper, and blocks until all
+// of them have finished.
+//
+// TWO CONTEXTS, because stopping has two separate steps:
+//
+//   - stopCtx ends when we should stop CLAIMING (SIGTERM). The claim loops
+//     and the reaper watch it.
+//   - jobsCtx ends when RUNNING jobs must stop (the drain timeout passed).
+//     Handlers run under it.
+//
+// If jobs used stopCtx, SIGTERM would cancel every running job instantly
+// instead of letting them finish. In tests, passing the same context twice
+// means "stop everything at once".
+//
+// Why a FIXED number of loops? Goroutines are cheap, but the work isn't:
+// each job may hold a DB connection, an HTTP connection and memory. With 10
+// loops, at most 10 jobs run at once; extra jobs wait safely in Postgres.
+// That's backpressure.
+func (w *Worker) Run(stopCtx, jobsCtx context.Context) error {
+	slog.Info("worker started", "worker_id", w.id, "concurrency", w.concurrency, "lease_seconds", w.lease)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w.reaper(stopCtx)
+	}()
+	for i := 0; i < w.concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.loop(stopCtx, jobsCtx)
+		}()
+	}
+	wg.Wait() // every loop has stopped claiming and finished (or released) its job
+	slog.Info("worker stopped", "worker_id", w.id)
+	return nil
+}
+
+// loop claims one job at a time until stopCtx is cancelled. The job it is
+// running when that happens still finishes (under jobsCtx).
+func (w *Worker) loop(stopCtx, jobsCtx context.Context) {
+	idle := 0
+	for stopCtx.Err() == nil {
+		job, err := w.store.ClaimJob(stopCtx, w.id, w.lease)
+		if err != nil {
+			// A real error (not just "queue empty") is logged, unless it is
+			// only the shutdown cancelling the query.
+			if !errors.Is(err, store.ErrNoJob) && stopCtx.Err() == nil {
+				slog.Error("claim failed", "worker_id", w.id, "err", err)
+			}
+			idle++
+			sleep(stopCtx, pollBackoff(idle)) // wait longer each empty poll
+			continue
+		}
+		idle = 0
+		w.execute(jobsCtx, job)
+	}
+}
+
+// execute runs one job's handler and records the result.
+//
+// No database connection or transaction is held while the handler runs:
+// ClaimJob's statement has already committed. If we kept a transaction open
+// during a slow job, a few slow jobs would hold every pooled connection and
+// everything would stall.
+func (w *Worker) execute(jobsCtx context.Context, job *store.Job) {
+	log := slog.With("worker_id", w.id, "job_id", job.ID, "type", job.Type, "attempt", job.Attempts)
+
+	// Per-job deadline: a handler that hangs can't block this loop forever.
+	jctx, cancel := context.WithTimeout(jobsCtx, w.jobTimeout)
+	defer cancel()
+
+	// The heartbeat gets its own child context so we can stop it the moment
+	// the handler returns (otherwise it would leak, extending a finished
+	// job's lease). It can call cancel to abort the handler if we lose the job.
+	hbCtx, stopHB := context.WithCancel(jctx)
+	go w.heartbeat(hbCtx, job, cancel)
+	err := w.runHandler(jctx, job)
+	stopHB()
+
+	// Fresh context for the final write (see finalWriteTimeout).
+	dbCtx, dbCancel := context.WithTimeout(context.Background(), finalWriteTimeout)
+	defer dbCancel()
+	switch {
+	case err == nil:
+		err = w.store.Complete(dbCtx, job, w.id)
+	case jobsCtx.Err() != nil:
+		// We're shutting down and the drain timeout passed: hand the job back
+		// so another worker starts it now, not after the lease expires.
+		log.Info("shutdown: releasing unfinished job")
+		err = w.store.Release(dbCtx, job, w.id)
+	case isPermanent(err):
+		log.Warn("job failed permanently", "err", err)
+		err = w.store.Kill(dbCtx, job, w.id, err)
+	default:
+		log.Warn("job failed, will retry", "err", err)
+		err = w.store.Fail(dbCtx, job, w.id, err, retryDelay(job.Attempts))
+	}
+	if errors.Is(err, store.ErrLostOwnership) {
+		// Our lease expired and the job was requeued (maybe it is running
+		// elsewhere now). Fencing rejected our write; that's correct.
+		log.Warn("lost ownership; result discarded")
+	} else if err != nil {
+		// e.g. the database is down. The lease will expire and the reaper
+		// will requeue the job, so it isn't lost.
+		log.Error("record job result", "err", err)
+	}
+}
+
+// runHandler finds and calls the job's handler. An unknown type is a
+// permanent error (no retry can fix it), and a panicking handler becomes an
+// ordinary error instead of crashing the whole worker process.
+func (w *Worker) runHandler(ctx context.Context, job *store.Job) (err error) {
+	h, ok := w.handlers[job.Type]
+	if !ok {
+		return Permanent(fmt.Errorf("unknown job type %q", job.Type))
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("handler panicked: %v", r)
+		}
+	}()
+	return h(ctx, job.Payload)
+}
