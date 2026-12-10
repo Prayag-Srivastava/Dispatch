@@ -1,0 +1,64 @@
+# The full local stack: Postgres, migrations, API, 3 workers, a test webhook
+# receiver.  docker compose up --build
+services:
+  postgres:
+    image: postgres:16
+    environment: { POSTGRES_USER: dispatch, POSTGRES_PASSWORD: dispatch, POSTGRES_DB: dispatch }
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dispatch"]
+      interval: 2s
+      retries: 30
+  migrate:
+    image: migrate/migrate:v4.17.1
+    volumes: [./migrations:/migrations]
+    command: ["-path", "/migrations", "-database", "postgres://dispatch:dispatch@postgres:5432/dispatch?sslmode=disable", "up"]
+    depends_on: { postgres: { condition: service_healthy } }
+  api:
+    build: .
+    entrypoint: ["/app/api"]
+    environment:
+      DATABASE_URL: postgres://dispatch:dispatch@postgres:5432/dispatch?sslmode=disable
+      # Extension 7: token bucket per API key. For the Week 4 load and chaos
+      # tests, start the stack with RATE_LIMIT_PER_SECOND=0 (off).
+      RATE_LIMIT_CAPACITY: ${RATE_LIMIT_CAPACITY:-100}
+      RATE_LIMIT_PER_SECOND: ${RATE_LIMIT_PER_SECOND:-20}
+    ports: ["8080:8080"]
+    depends_on: { migrate: { condition: service_completed_successfully } }
+  worker:
+    build: .
+    entrypoint: ["/app/worker"]
+    environment:
+      DATABASE_URL: postgres://dispatch:dispatch@postgres:5432/dispatch?sslmode=disable
+      WEBHOOK_SECRET: dev-secret
+      ALLOW_PRIVATE_WEBHOOKS: "true"   # local only: the receiver is on the private Docker network
+      WORKER_QUEUES: "critical:4,default:10,low:2"   # Extension 1: one pool per queue
+      METRICS_ADDR: ":2112"             # Extension 5: Prometheus scrapes this
+    deploy: { replicas: 3 }
+    stop_grace_period: 30s             # > the worker's 20s drain timeout
+    depends_on: { migrate: { condition: service_completed_successfully } }
+  receiver:
+    build: .
+    entrypoint: ["/app/receiver"]
+    environment: { WEBHOOK_SECRET: dev-secret }
+  # Extension 5: metrics. Workers serve /metrics on :2112 (not published:
+  # only Prometheus, on the same Docker network, needs it).
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes: ["./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      # Local demo only: anyone can VIEW without logging in (admin/admin to edit).
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/dispatch.json
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+volumes:
+  pgdata:
