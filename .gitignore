@@ -1,5 +1,7 @@
-# Local environment files (copy from .env.example)
+# Local environment files
 .env
+.env.*
+!.env.example
 
 # Build output
 bin/
@@ -7,6 +9,7 @@ bin/
 *.test
 *.out
 *.prof
+coverage.out
 
 # Editors / OS
 .idea/
@@ -16,3 +19,6 @@ bin/
 # Dashboard (ext8)
 node_modules/
 dist/
+
+# Claude local configuration
+.claude/
